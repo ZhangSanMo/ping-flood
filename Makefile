@@ -3,7 +3,7 @@ BUILD_DIR = build
 TARGET = $(BUILD_DIR)/ping-flood.exe
 
 CFLAGS = -Wall -Wextra -g
-LDFLAGS = -lws2_32
+LDFLAGS = -lws2_32 -lwinmm
 
 # 自动发现 src 目录下的所有 .c 源文件
 SRC = $(wildcard src/*.c)
