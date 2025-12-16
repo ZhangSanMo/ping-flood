@@ -1,6 +1,6 @@
 /*
- * Advanced ICMP Pinger / UDP Flood Simulator (Windows)
- * Features: High Precision Timing, Anti-Burst, Micro-Batching
+ * Advanced ICMP Pinger / UDP Flood Simulator (Windows) 
+ * Features: High Precision Timing, Anti-Burst, Micro-Batching, Graceful Exit
  * Compiler: MSVC (Visual Studio) or MinGW
  */
 
@@ -23,7 +23,8 @@
 #define ICMP_ECHO 8
 #define ICMP_ECHOREPLY 0
 #define MAX_PACKET_SIZE 65535
-#define MAX_CATCHUP_MS 50   // 最大允许追赶的时间窗口 (ms)，超过则重置，防止爆发
+#define MAX_CATCHUP_MS 50    // 最大允许追赶的时间窗口 (ms)
+#define MAX_SLEEP_SAFETY_MS 200 // 最大允许单次休眠时间，防止计算异常导致睡死
 
 // --- 数据结构 ---
 
@@ -48,23 +49,23 @@ typedef struct {
     unsigned short icmp_seq;
 } ICMP_HDR;
 
-// --- 终极定速器 (Pacer) ---
 typedef struct {
-    LARGE_INTEGER frequency;        // CPU 频率
-    LARGE_INTEGER start_time;       // 任务起始时间
-    double interval_ticks;          // 单包间隔 (Tick)
-    long long packets_sent_logical; // 逻辑上已发送的包数 (用于计算时间)
-    
-    int batch_counter;              // 当前 Batch 已处理数量
-    long long max_catchup_ticks;    // 防爆发阈值
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER start_time;
+    double interval_ticks;
+    long long packets_sent_logical;
+    int batch_counter;
+    long long max_catchup_ticks;
+    long long max_wait_safety_ticks;
 } Pacer;
 
 // --- 全局变量 ---
-volatile long g_packets_sent = 0;
+// 使用 volatile 确保多线程可见性
+volatile long g_packets_sent = 0; // 成功进入网卡缓冲区的包
+volatile long g_packets_blocked = 0; // 因缓冲区满被系统拒绝的包
 volatile long g_packets_recv = 0;
 volatile int  g_running = 1;
 
-// 配置参数
 struct sockaddr_in dest_addr;
 char *g_target_ip_str;
 int g_packet_size;
@@ -72,6 +73,16 @@ int g_total_size;
 int g_pps_target;
 unsigned short g_id;
 SOCKET g_sock = INVALID_SOCKET;
+
+// --- Ctrl+C 处理句柄 ---
+BOOL WINAPI ConsoleHandler(DWORD signal) {
+    if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT || signal == CTRL_CLOSE_EVENT) {
+        printf("\n\n[!] Ctrl+C Detected. Stopping gracefully...\n");
+        g_running = 0; // 通知线程退出
+        return TRUE;   // 告诉系统我们已经处理了信号，不要直接强杀
+    }
+    return FALSE;
+}
 
 // --- 辅助函数：校验和 ---
 unsigned short checksum(unsigned short *buffer, int size) {
@@ -89,7 +100,6 @@ unsigned short checksum(unsigned short *buffer, int size) {
 }
 
 // --- Pacer 实现 ---
-
 void Pacer_Init(Pacer *p, int packets_per_second) {
     QueryPerformanceFrequency(&p->frequency);
     QueryPerformanceCounter(&p->start_time);
@@ -102,10 +112,10 @@ void Pacer_Init(Pacer *p, int packets_per_second) {
         p->interval_ticks = 0;
     }
 
-    // 计算最大追赶阈值 (Tick)
     p->max_catchup_ticks = (p->frequency.QuadPart / 1000) * MAX_CATCHUP_MS;
+    // 设定最大等待时间安全阀，防止数学计算异常导致线程卡死
+    p->max_wait_safety_ticks = (p->frequency.QuadPart / 1000) * MAX_SLEEP_SAFETY_MS;
 
-    // 全局提升 Sleep 精度
     timeBeginPeriod(1);
 }
 
@@ -113,31 +123,18 @@ void Pacer_Destroy(Pacer *p) {
     timeEndPeriod(1);
 }
 
-// 核心等待函数
-// batch_size: 本次批量发送的大小
 void Pacer_Wait(Pacer *p, int batch_size) {
-    // 全速模式直接返回
-    if (p->interval_ticks <= 0) {
-        return;
-    }
+    if (p->interval_ticks <= 0) return;
 
-    // --- 微批量逻辑 (Micro-Batching) ---
-    // 只有当攒满一个 Batch 时，才检查时间
     p->batch_counter++;
     if (p->batch_counter < batch_size) {
-        // 还没攒够，快速返回继续发
         p->packets_sent_logical++; 
         return;
     }
     
-    // 攒够了，准备结算时间，并重置计数器
     p->batch_counter = 0;
-    p->packets_sent_logical++; // 加上当前这一包
+    p->packets_sent_logical++;
 
-    // --- 时间同步逻辑 ---
-    
-    // 计算包含当前包在内，理论上应该到达的时间点
-    // Target = Start + (Count * Interval)
     long long offset = (long long)(p->packets_sent_logical * p->interval_ticks);
     long long target_time = p->start_time.QuadPart + offset;
 
@@ -145,26 +142,28 @@ void Pacer_Wait(Pacer *p, int batch_size) {
     QueryPerformanceCounter(&current);
     long long wait_ticks = target_time - current.QuadPart;
 
-    // --- 防积压爆发 (Anti-Burst) ---
-    // 如果 wait_ticks < -threshold，说明系统严重卡顿或掉速
-    // 此时不要试图追赶，而是重置时间轴
+    // --- 异常时间处理 ---
+    
+    // 情况1: 系统严重卡顿 (wait_ticks 极小负数) -> 重置时间轴
     if (wait_ticks < -p->max_catchup_ticks) {
-        // 重置策略：将 start_time 移动，使得 target_time == current_time
-        // 也就是放弃过去的落后，从现在重新对齐
+        p->start_time.QuadPart = current.QuadPart - offset;
+        wait_ticks = 0;
+    }
+    
+    // 情况2: 计算异常或时钟跳变 (wait_ticks 极大正数) -> 强制不等待，防止发包为0
+    // 如果算出需要等待超过 200ms，说明逻辑肯定错了（对于高频发包来说），直接跳过等待
+    if (wait_ticks > p->max_wait_safety_ticks) {
+        // 同样重置时间轴，防止后续一直错
         p->start_time.QuadPart = current.QuadPart - offset;
         wait_ticks = 0;
     }
 
-    // --- 混合等待 (Hybrid Wait) ---
-    // 阈值：2ms。大于2ms使用 Sleep(1) 省电，小于2ms使用自旋
-    long long sleep_threshold = (p->frequency.QuadPart / 1000) * 2;
+    long long sleep_threshold = (p->frequency.QuadPart / 1000) * 2; // 2ms
 
     while (wait_ticks > 0) {
         if (wait_ticks > sleep_threshold) {
             Sleep(1); 
         } else {
-            // 自旋 (Busy Wait)
-            // 如果是 MSVC，使用 _mm_pause() 优化 CPU 流水线
             #ifdef _MSC_VER
             _mm_pause();
             #endif
@@ -200,28 +199,27 @@ unsigned __stdcall SenderThread(void *arg) {
     int batch_size = 1;
     if (g_pps_target > 5000) batch_size = 4;
     if (g_pps_target > 50000) batch_size = 10;
-    if (g_pps_target == 0) batch_size = 1; // 全速模式不需要 Batch wait 逻辑
+    if (g_pps_target == 0) batch_size = 1;
 
     unsigned short seq_no = 0;
 
     while (g_running) {
-        // --- 核心：定速控制 ---
         Pacer_Wait(&pacer, batch_size);
 
-        // 更新包头
         icmp_hdr->icmp_seq = seq_no++;
         icmp_hdr->icmp_cksum = 0;
         icmp_hdr->icmp_cksum = checksum((unsigned short *)send_buf, g_total_size);
 
-        // 发送
         int sent = sendto(g_sock, send_buf, g_total_size, 0, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
         
         if (sent != SOCKET_ERROR) {
+            // 使用 Interlocked 保证原子性
             InterlockedIncrement(&g_packets_sent);
         } else {
-            // 如果缓冲区满 (WSAEWOULDBLOCK)，轻轻让渡一下 CPU
-            // 不要完全 Sleep(1)，否则高速下会掉速太快
+            // 统计被阻塞的包
             if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                InterlockedIncrement(&g_packets_blocked);
+                // 缓冲区满时，稍作歇息，避免 CPU 空转 100% 却发不出包
                 Sleep(0);
             }
         }
@@ -241,17 +239,22 @@ unsigned __stdcall ReceiverThread(void *arg) {
     int addr_len = sizeof(struct sockaddr_in);
     struct sockaddr_in src_addr;
 
+    // 设置接收超时，避免 g_running 变 0 后无法从 recvfrom 退出
+    int timeout = 500;
+    setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+
     while (g_running) {
         int n = recvfrom(g_sock, recv_buf, sizeof(recv_buf), 0, (struct sockaddr *)&src_addr, &addr_len);
         
         if (n == SOCKET_ERROR) {
             int err = WSAGetLastError();
+            // 超时继续循环检查 g_running
+            if (err == WSAETIMEDOUT) continue;
             if (err == WSAEINTR || err == WSAENOTSOCK || err == WSAESHUTDOWN) break;
-            if (err == WSAECONNRESET) continue; // 忽略不可达错误
+            if (err == WSAECONNRESET) continue; 
             continue; 
         }
 
-        // 简易解析
         IP_HDR *ip_hdr = (IP_HDR *)recv_buf;
         int ip_header_len = (ip_hdr->ver_ihl & 0x0F) * 4;
 
@@ -259,7 +262,6 @@ unsigned __stdcall ReceiverThread(void *arg) {
 
         ICMP_HDR *icmp_hdr = (ICMP_HDR *)(recv_buf + ip_header_len);
 
-        // 过滤：只统计自己发的 Echo Reply
         if (icmp_hdr->icmp_type == ICMP_ECHOREPLY && icmp_hdr->icmp_id == g_id) {
             InterlockedIncrement(&g_packets_recv);
         }
@@ -269,16 +271,14 @@ unsigned __stdcall ReceiverThread(void *arg) {
 
 // --- 主程序 ---
 int main(int argc, char *argv[]) {
-    // 检查参数
+    // [修正] 注册 Ctrl+C 处理程序
+    if (!SetConsoleCtrlHandler(ConsoleHandler, TRUE)) {
+        printf("Error: Could not set control handler\n"); 
+        return 1;
+    }
+
     if (argc != 4) {
-        printf("\n=== Advanced High-Precision Pinger ===\n");
         printf("Usage: %s <IP> <Size> <PPS>\n", argv[0]);
-        printf("   IP:   Target IP Address\n");
-        printf("   Size: Payload Size (bytes)\n");
-        printf("   PPS:  Packets Per Second (0 for MAX SPEED)\n");
-        printf("\nExample:\n");
-        printf("   %s 192.168.1.1 64 1000    (Precision Mode)\n", argv[0]);
-        printf("   %s 192.168.1.1 64 50000   (Stress Mode)\n", argv[0]);
         return 1;
     }
 
@@ -288,106 +288,78 @@ int main(int argc, char *argv[]) {
     g_total_size = sizeof(ICMP_HDR) + g_packet_size;
     g_id = (unsigned short)GetCurrentProcessId();
 
-    if (g_packet_size < 0 || g_packet_size > 65000) {
-        printf("Error: Invalid packet size.\n");
-        return 1;
-    }
-
-    // Winsock 初始化
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        printf("Error: WSAStartup failed.\n");
-        return 1;
-    }
+    WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    // 创建 RAW Socket (需要管理员权限)
     g_sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     if (g_sock == INVALID_SOCKET) {
-        printf("Error: Could not create RAW socket. Error Code: %d\n", WSAGetLastError());
-        printf("Hint: Please run this program as Administrator.\n");
-        WSACleanup();
+        printf("Error: Need Administrator privileges.\n");
         return 1;
     }
 
-    // --- 关键优化：大幅增加内核缓冲区 ---
-    // 默认缓冲区太小，不足以支撑高速发包或瞬时流量
-    int buf_size = 4 * 1024 * 1024; // 4MB
+    int buf_size = 8 * 1024 * 1024; // 增大到 8MB
     setsockopt(g_sock, SOL_SOCKET, SO_SNDBUF, (char*)&buf_size, sizeof(buf_size));
     setsockopt(g_sock, SOL_SOCKET, SO_RCVBUF, (char*)&buf_size, sizeof(buf_size));
+    
+    // 设置非阻塞模式，防止发送线程在 sendto 处无限等待
+    u_long mode = 1;
+    ioctlsocket(g_sock, FIONBIO, &mode);
 
-    // 设置目标
     dest_addr.sin_family = AF_INET;
     dest_addr.sin_addr.s_addr = inet_addr(g_target_ip_str);
-    if (dest_addr.sin_addr.s_addr == INADDR_NONE) {
-        printf("Error: Invalid IP address.\n");
-        return 1;
-    }
 
-    printf("--- Test Configuration ---\n");
-    printf("Target IP:    %s\n", g_target_ip_str);
-    printf("Packet Size:  %d bytes (+IP/ICMP headers)\n", g_packet_size);
-    printf("Target PPS:   %d %s\n", g_pps_target, g_pps_target == 0 ? "(MAX SPEED)" : "");
-    printf("Process ID:   %d\n", g_id);
-    printf("Buffer Size:  4 MB\n");
-    printf("\n[Press 'ESC' to Stop]\n\n");
+    printf("Pinging %s with %d bytes data @ %d PPS\n", g_target_ip_str, g_packet_size, g_pps_target);
+    printf("Press 'Ctrl+C' to Stop.\n\n");
 
-    // 启动线程
     HANDLE hSender = (HANDLE)_beginthreadex(NULL, 0, SenderThread, NULL, 0, NULL);
     HANDLE hReceiver = (HANDLE)_beginthreadex(NULL, 0, ReceiverThread, NULL, 0, NULL);
 
-    // 提升发送线程优先级，确保不被 UI 或其他低优先级任务打断
     if (hSender) SetThreadPriority(hSender, THREAD_PRIORITY_TIME_CRITICAL);
     if (hReceiver) SetThreadPriority(hReceiver, THREAD_PRIORITY_HIGHEST);
 
     long last_sent = 0;
+    long last_blocked = 0;
     long last_recv = 0;
 
-    // 监控循环
     while (g_running) {
-        // 简单的非阻塞键盘检测
-        if (_kbhit()) {
-            int ch = _getch();
-            if (ch == 27) { // ESC
-                g_running = 0;
-                break;
-            }
-        }
+        Sleep(1000);
 
-        Sleep(1000); // 采样间隔 1s
+        // 使用原子操作读取当前值，防止读取过程中数据撕裂
+        long curr_sent = InterlockedExchangeAdd(&g_packets_sent, 0);
+        long curr_blocked = InterlockedExchangeAdd(&g_packets_blocked, 0);
+        long curr_recv = InterlockedExchangeAdd(&g_packets_recv, 0);
 
-        long curr_sent = g_packets_sent;
-        long curr_recv = g_packets_recv;
-
-        long sent_pps = curr_sent - last_sent;
-        long recv_pps = curr_recv - last_recv;
+        long pps_sent = curr_sent - last_sent;
+        long pps_blocked = curr_blocked - last_blocked;
+        long pps_recv = curr_recv - last_recv;
 
         last_sent = curr_sent;
+        last_blocked = curr_blocked;
         last_recv = curr_recv;
 
-        // 丢包率计算 (近似值)
         float loss = 0.0f;
-        if (sent_pps > 0) {
-            loss = (1.0f - ((float)recv_pps / (float)sent_pps)) * 100.0f;
+        if (pps_sent > 0) {
+            loss = (1.0f - ((float)pps_recv / (float)pps_sent)) * 100.0f;
+            if (loss < 0) loss = 0;
         }
-        if (loss < 0) loss = 0.0f; 
 
-        // 格式化输出
-        printf("\r\n[STATS] Tx: %-7ld pps | Rx: %-7ld pps | Loss: %5.1f%% | Total Sent: %ld   ", 
-               sent_pps, recv_pps, loss, curr_sent);
+        // 统计显示增加 "Block" 字段
+        // 如果 Block 很高，说明网卡/OS 发送缓冲区满了，不是程序卡死，而是物理瓶颈
+        printf("\rTx: %-6ld | Blocked: %-5ld | Rx: %-6ld | Loss: %5.1f%% | Total: %ld ", 
+               pps_sent, pps_blocked, pps_recv, loss, curr_sent);
+        
+        // 强制刷新缓冲区，防止界面假死看似卡住
+        fflush(stdout); 
     }
 
-    printf("\n\nStopping threads...\n");
-    
-    // 关闭 Socket 会强制唤醒阻塞中的 recvfrom
-    closesocket(g_sock);
+    printf("\n\nStopping...\n");
+    closesocket(g_sock); // 关闭 socket 会中断 recvfrom
 
     WaitForSingleObject(hSender, 2000);
     WaitForSingleObject(hReceiver, 2000);
     CloseHandle(hSender);
     CloseHandle(hReceiver);
-
     WSACleanup();
-    printf("Done.\n");
 
     return 0;
 }
